@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Generic;
+using Xunit;
 using Core.Models;
 using Core.Services;
 
@@ -8,7 +11,6 @@ public class AssignmentTests
     [Fact]
     public void TestCapacityConstraintFailure()
     {
-        // Scenario: Create a single MotoCourier with capacity 5. Create an order with a payload size of 10.
         var moto = new MotoCourier(1, 5, (0, 0));
         var vehicles = new List<IVehicle> { moto };
         
@@ -25,17 +27,12 @@ public class AssignmentTests
         var service = new OrderAssignmentService();
         var result = service.AssignOrder(vehicles, order);
 
-        // Assertion: Assert that the assignment service returns a result indicating no vehicle found.
         Assert.Null(result);
     }
 
     [Fact]
     public void TestTimeWindowFeasibility()
     {
-        // Scenario: Create two identical CarCouriers. 
-        // Place one very close to a pickup point and the other very far away. 
-        // The far courier's estimated travel time pushes its arrival past the TimeWindowEnd.
-        
         var pickup = (0.0, 0.0);
         var closeStart = (1.0, 0.0); // Distance 1. Travel time = 1 / 0.5 = 2 mins
         var farStart = (1000.0, 0.0); // Distance 1000. Travel time = 1000 / 0.5 = 2000 mins
@@ -50,7 +47,6 @@ public class AssignmentTests
             PickupLocation = pickup,
             DeliveryLocation = (10, 10),
             PayloadSize = 10,
-            // Window allows for 10 minutes travel time
             TimeWindowStart = DateTime.Now,
             TimeWindowEnd = DateTime.Now.AddMinutes(10) 
         };
@@ -58,7 +54,6 @@ public class AssignmentTests
         var service = new OrderAssignmentService();
         var result = service.AssignOrder(vehicles, order);
 
-        // Assertion: Assert that the assignment service assigns the order only to the near courier
         Assert.NotNull(result);
         Assert.Equal(nearCar.Id, result!.Id);
     }
@@ -66,21 +61,6 @@ public class AssignmentTests
     [Fact]
     public void TestTypePreferenceAndProximity()
     {
-        // Scenario: Create one CarCourier (A) and one MotoCourier (B). 
-        // Both are available and meet all hard constraints. 
-        // The CarCourier (A) is slightly closer to the pickup location than the MotoCourier (B).
-        // However, Moto is faster (0.75 vs 0.5).
-        
-        // Let's set distances such that Car is closer by distance, but Moto arrives sooner due to speed.
-        // Car Speed = 0.5 units/min. Moto Speed = 0.75 units/min.
-        
-        // Car at distance 10. Time = 10 / 0.5 = 20 mins.
-        // Moto at distance 12. Time = 12 / 0.75 = 16 mins.
-        
-        // So Car is closer (10 < 12), but Moto is faster (16 < 20).
-        // The scoring logic prioritizes "Shortest estimated travel time".
-        // So Moto should be selected.
-        
         var pickup = (0.0, 0.0);
         var carStart = (10.0, 0.0);
         var motoStart = (12.0, 0.0);
@@ -102,9 +82,192 @@ public class AssignmentTests
         var service = new OrderAssignmentService();
         var result = service.AssignOrder(vehicles, order);
 
-        // Assertion: The assignment logic should select the vehicle with the best score (lowest travel time).
         // Moto time = 16, Car time = 20. Moto wins.
         Assert.NotNull(result);
         Assert.Equal(moto.Id, result!.Id);
+    }
+
+    [Fact]
+    public void TestBusyStatusExclusion()
+    {
+        // Scenario: Two identical couriers, one is busy, one is free.
+        var busyCar = new CarCourier(1, 100, (0, 0)) { IsBusy = true };
+        var freeCar = new CarCourier(2, 100, (0, 0)) { IsBusy = false };
+        var vehicles = new List<IVehicle> { busyCar, freeCar };
+
+        var order = new DeliveryOrder
+        {
+            Id = 1,
+            PickupLocation = (0, 0),
+            DeliveryLocation = (10, 10),
+            PayloadSize = 10,
+            TimeWindowStart = DateTime.Now,
+            TimeWindowEnd = DateTime.Now.AddHours(1)
+        };
+
+        var service = new OrderAssignmentService();
+        var result = service.AssignOrder(vehicles, order);
+
+        Assert.NotNull(result);
+        Assert.Equal(freeCar.Id, result!.Id);
+    }
+
+    [Fact]
+    public void TestStrictTypeRequirement()
+    {
+        // Scenario: Order requires Car. Available Moto is closer/faster. Available Car is further.
+        // System must pick Car.
+        
+        var motoStart = (1.0, 0.0); // Very close
+        var carStart = (10.0, 0.0); // Further away
+
+        var moto = new MotoCourier(1, 100, motoStart);
+        var car = new CarCourier(2, 100, carStart);
+        var vehicles = new List<IVehicle> { moto, car };
+
+        var order = new DeliveryOrder
+        {
+            Id = 1,
+            PickupLocation = (0, 0),
+            DeliveryLocation = (10, 10),
+            PayloadSize = 10,
+            RequiredVehicleType = VehicleType.Car, // Strict requirement
+            TimeWindowStart = DateTime.Now,
+            TimeWindowEnd = DateTime.Now.AddHours(1)
+        };
+
+        var service = new OrderAssignmentService();
+        var result = service.AssignOrder(vehicles, order);
+
+        Assert.NotNull(result);
+        Assert.Equal(car.Id, result!.Id);
+    }
+
+    [Fact]
+    public void TestWaitTimeScoring()
+    {
+        // Scenario: 
+        // Vehicle A arrives at T+10. Window starts at T+10. Wait = 0. Total Score = 10.
+        // Vehicle B arrives at T+5. Window starts at T+10. Wait = 5. Total Score = 5 (travel) + 2.5 (wait penalty) = 7.5.
+        // Vehicle B should be preferred because it's faster overall, even with wait penalty.
+        
+        // Let's adjust to make Wait Penalty significant.
+        // Vehicle A: Distance 20. Speed 0.5. Travel = 40. Arrival T+40. Window Start T+40. Score = 40.
+        // Vehicle B: Distance 10. Speed 0.5. Travel = 20. Arrival T+20. Window Start T+40. Wait = 20.
+        // Score B = 20 + (20 * 0.5) = 30.
+        // B (30) < A (40). B wins.
+        
+        // What if Wait Penalty is high? Say we want to discourage early arrival?
+        // Current logic: Wait * 0.5.
+        
+        var pickup = (0, 0);
+        var farStart = (20.0, 0.0); // Car A
+        var nearStart = (10.0, 0.0); // Car B
+
+        var carA = new CarCourier(1, 100, farStart);
+        var carB = new CarCourier(2, 100, nearStart);
+        var vehicles = new List<IVehicle> { carA, carB };
+
+        var order = new DeliveryOrder
+        {
+            Id = 1,
+            PickupLocation = pickup,
+            DeliveryLocation = (100, 100),
+            PayloadSize = 10,
+            TimeWindowStart = DateTime.Now.AddMinutes(40), // Window starts in 40 mins
+            TimeWindowEnd = DateTime.Now.AddMinutes(100)
+        };
+
+        var service = new OrderAssignmentService();
+        var result = service.AssignOrder(vehicles, order);
+
+        // Car A arrives at T+40. Wait 0. Score 40.
+        // Car B arrives at T+20. Wait 20. Score 20 + 10 = 30.
+        // Car B should be selected.
+        Assert.NotNull(result);
+        Assert.Equal(carB.Id, result!.Id);
+    }
+
+    [Fact]
+    public void TestExactCapacityMatch()
+    {
+        // Scenario: Order payload equals vehicle capacity. Should pass.
+        var vehicle = new CarCourier(1, 10, (0, 0)); // Capacity 10
+        var vehicles = new List<IVehicle> { vehicle };
+
+        var order = new DeliveryOrder
+        {
+            Id = 1,
+            PickupLocation = (0, 0),
+            DeliveryLocation = (10, 10),
+            PayloadSize = 10, // Exact match
+            TimeWindowStart = DateTime.Now,
+            TimeWindowEnd = DateTime.Now.AddHours(1)
+        };
+
+        var service = new OrderAssignmentService();
+        var result = service.AssignOrder(vehicles, order);
+
+        Assert.NotNull(result);
+        Assert.Equal(vehicle.Id, result!.Id);
+    }
+
+    [Fact]
+    public void TestBoundaryTimeWindow()
+    {
+        // Scenario: Vehicle arrives exactly at TimeWindowEnd. Should pass (inclusive).
+        // Distance 10. Speed 0.5. Travel Time = 20 mins.
+        // Window End = Now + 20 mins.
+        
+        var vehicle = new CarCourier(1, 100, (10, 0));
+        var vehicles = new List<IVehicle> { vehicle };
+
+        var order = new DeliveryOrder
+        {
+            Id = 1,
+            PickupLocation = (0, 0),
+            DeliveryLocation = (10, 10),
+            PayloadSize = 10,
+            TimeWindowStart = DateTime.Now,
+            TimeWindowEnd = DateTime.Now.AddMinutes(20) // Exact arrival time
+        };
+
+        var service = new OrderAssignmentService();
+        var result = service.AssignOrder(vehicles, order);
+
+        Assert.NotNull(result);
+        Assert.Equal(vehicle.Id, result!.Id);
+    }
+
+    [Fact]
+    public void TestMixedConstraintFailures()
+    {
+        // Scenario: 3 Vehicles.
+        // 1. Busy (Fails Availability)
+        // 2. Too Small (Fails Capacity)
+        // 3. Wrong Type (Fails Type)
+        // Result: No assignment.
+        
+        var busyCar = new CarCourier(1, 100, (0, 0)) { IsBusy = true };
+        var smallCar = new CarCourier(2, 5, (0, 0)); // Capacity 5
+        var moto = new MotoCourier(3, 100, (0, 0)); // Wrong Type
+
+        var vehicles = new List<IVehicle> { busyCar, smallCar, moto };
+
+        var order = new DeliveryOrder
+        {
+            Id = 1,
+            PickupLocation = (0, 0),
+            DeliveryLocation = (10, 10),
+            PayloadSize = 10, // Needs > 5
+            RequiredVehicleType = VehicleType.Car, // Needs Car
+            TimeWindowStart = DateTime.Now,
+            TimeWindowEnd = DateTime.Now.AddHours(1)
+        };
+
+        var service = new OrderAssignmentService();
+        var result = service.AssignOrder(vehicles, order);
+
+        Assert.Null(result);
     }
 }
